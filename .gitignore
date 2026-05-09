@@ -1,0 +1,6 @@
+*.skill
+.DS_Store
+__pycache__/
+*.pyc
+.openproject-instance.json
+.openproject-import-state.json
