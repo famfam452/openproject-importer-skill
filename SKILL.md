@@ -101,6 +101,68 @@ After applying, give the user:
 - A clickable URL: `https://<openproject-host>/projects/<identifier>/work_packages` so they can see the result.
 - A note that **search re-indexing, notifications, and webhooks did not fire** — this is direct DB. If their OpenProject uses the search backend, they may need to run `bundle exec rake search_engine:reindex` from the OpenProject pod.
 
+## Reverse sync: pulling OpenProject changes back into markdown
+
+`scripts/sync_from_openproject.py` walks the inverse path. Use it when the team has been updating work_packages in the OpenProject UI (status changes, assignments, sprint planning) and you want those changes reflected in the markdown frontmatter.
+
+The model is **hybrid**: OpenProject owns frontmatter live-execution fields; markdown owns the body. Concretely:
+
+| Layer | Source of truth | Direction |
+|---|---|---|
+| Markdown body (everything after the closing `---`) | Markdown | docs → OP (via `import_backlog.py`) |
+| Frontmatter live-execution fields: `title`, `status`, `priority`, `assignee`, `sprint`, `start_date`, `due_date` | OpenProject | OP → docs (via `sync_from_openproject.py`) |
+| Frontmatter engineering metadata: `id`, `type`, `parent`, `estimate`, `discipline`, `labels`, `depends_on`, `touches`, etc. | Markdown | preserved untouched on both sides |
+
+This split lets the OP UI own day-to-day execution state without overwriting the engineering judgement encoded in markdown.
+
+### Running it
+
+```bash
+python scripts/sync_from_openproject.py \
+    --project pat-de-web \
+    --project-root /path/to/repo \
+    --dry-run
+```
+
+`--project-root` defaults to the current directory. The script expects `docs/.openproject/state.json` (created by `import_backlog.py`) under that root — it uses the `external_id ↔ work_package_id` map to know which markdown file each OP item updates.
+
+Always dry-run first. The output enumerates every field-level change per item, plus two side reports:
+
+- **NEW IN OP** — work_packages with no matching `external_id` in state.json (created via the UI). The script auto-creates a stub markdown file under `docs/tasks/` with frontmatter from OP and an empty body for the human to fill in.
+- **DOCS MISSING IN OP** — `external_id`s in state.json whose work_package no longer exists in OP (deleted via the UI). The script reports them; cleanup is manual.
+
+When the user is satisfied, re-run with `--apply`.
+
+### Configuring which fields OP owns
+
+By default the script syncs `title, status, priority, assignee, sprint, start_date, due_date, estimate`. Override per-project via `mapping.json`:
+
+```json
+{
+  "op_owned_fields": ["status", "priority", "assignee", "sprint"]
+}
+```
+
+Notably absent from defaults: `story_points`. OpenProject defaults this on insert, so syncing it floods the change report with noise. Add it to `op_owned_fields` once sprint planning starts assigning real points in OP.
+
+### What this does NOT do
+
+- **No description body sync (OP → docs).** Bodies stay docs-owned. If someone edits a description in the OP UI, those edits are not pulled back, and the next forward sync will overwrite them. Tell teammates: don't edit descriptions in the UI; edit the markdown file and run `import_backlog.py`.
+- **No automatic schedule.** All syncs are manual. If you want recurring sync, wrap the script in a CI workflow or cron — but only after a few manual runs prove the output is what the team wants.
+- **No conflict detection.** If a field changes in both OP and markdown between syncs, the apply step always wins for OP. The diff is logged so the human can see what got overwritten.
+
+### Workflow rules to communicate
+
+After the first reverse sync lands, the team needs to follow:
+
+1. **Edit the body in markdown.** Body changes flow forward via `import_backlog.py`.
+2. **Edit live state in the OpenProject UI.** Status/assignee/sprint/dates flow back via `sync_from_openproject.py`.
+3. **Don't edit live-state frontmatter directly in markdown** — the next reverse sync overwrites it.
+4. **Engineering metadata stays in markdown** (`depends_on`, `touches`, `discipline`, `labels`).
+5. **Run reverse sync before forward sync** when you have changes pending in both directions, so the unified state is what gets pushed.
+
+Document these rules somewhere visible in the user's repo (e.g. `docs/.openproject/README.md`) — without them, the team will silently lose work.
+
 ## What the source items look like
 
 The skill normalizes everything into this internal schema before passing to the import script:
@@ -212,6 +274,8 @@ Show the user the file, let them edit, then re-run.
 - **Don't store the password.** The inspect script uses `getpass` and the import script reads it from env (`OPENPROJECT_DB_PASSWORD`) or prompts. Never write it to a file or to your reply.
 - **Don't claim the import is "complete" without flagging the limits.** No notifications fire, no webhooks, no search reindex, no Rails validations were checked. State this clearly so the user knows what to do next (typically: run a search reindex if they use the search feature).
 - **Don't try to handle custom fields or attachments in the first pass.** They're in scope for a v2. The skill currently maps only the core columns of `work_packages`.
+- **Don't run reverse sync (`sync_from_openproject.py`) without first agreeing the field-ownership split with the user.** The default `OP_OWNED_FIELDS` is opinionated. If the user expects markdown to remain authoritative for, say, `priority`, the default sync silently overwrites their docs. Confirm the split, write `op_owned_fields` into `mapping.json`, then run.
+- **Don't sync description bodies from OP back to docs.** It's deliberately not implemented — the body sync direction is one-way (docs → OP). If the user asks for it, push back: OP's WYSIWYG editor flattens markdown structure (frontmatter, code blocks, lists) and a round-trip degrades the source over time.
 
 ## Operational tips
 
@@ -225,5 +289,8 @@ Show the user the file, let them edit, then re-run.
 
 ## Reference files
 
+- `scripts/import_backlog.py` — Forward sync: docs → OpenProject. Inserts/updates work_packages with proper journal snapshots.
+- `scripts/inspect_openproject.py` — DB probe; emits the instance JSON consumed by both scripts.
+- `scripts/sync_from_openproject.py` — Reverse sync: OpenProject → docs frontmatter. See "Reverse sync" section above.
 - `references/schema_notes.md` — How journals + work_package_journals + validity_period work together. Read before debugging an import failure or considering schema-touching changes.
 - `references/mapping_examples.md` — Worked examples of `mapping.json` for common naming differences (Jira-style → OpenProject defaults, Scrum-style → Kanban-style, custom statuses).
